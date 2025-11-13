@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <!-- A-Frame + extras + MindAR -->
+    <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/gh/donmccurdy/aframe-extras@v7.0.0/dist/aframe-extras.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
+
+    <!-- ffmpeg.wasm (UMD) -->
+    <script src="https://unpkg.com/@ffmpeg/ffmpeg@0.12.6/dist/ffmpeg.min.js"></script>
+
+    <style>
+      /* --- Capture button --- */
+      #captureBtn {
+        position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+        width: 76px; height: 76px; border-radius: 50%;
+        background: rgba(0,0,0,0.55); border: 3px solid white;
+        box-shadow: 0 6px 24px rgba(0,0,0,0.35);
+        display: grid; place-items: center; z-index: 9999;
+        -webkit-tap-highlight-color: transparent; user-select: none; touch-action: manipulation;
+        transition: opacity 160ms ease, transform 160ms ease;
+      }
+      #captureBtn.hidden{opacity:0;transform:translateX(-50%) translateY(10px) scale(0.9);pointer-events:none}
+      #captureBtn .inner{width:54px;height:54px;border-radius:50%;background:white;transition:transform 120ms,background 120ms,border-radius 120ms}
+      #captureBtn.pressed .inner{transform:scale(0.94)}
+      #captureBtn.recording{border-color:#ff4444}
+      #captureBtn.recording .inner{background:#ff4444;border-radius:18px;transform:scale(0.9)}
+      #captureBtn.recording::after{content:"";position:absolute;width:96px;height:96px;border-radius:50%;border:3px solid rgba(255,68,68,0.6);animation:pulse 1.2s ease-out infinite}
+      @keyframes pulse{0%{transform:scale(0.9);opacity:1}100%{transform:scale(1.2);opacity:0}}
+      #recBadge{
+        position: fixed; bottom: 114px; left: 50%; transform: translateX(-50%);
+        padding: 6px 10px; background: rgba(0,0,0,0.65); color: #ffaaaa; border: 1px solid #ff4444;
+        border-radius: 10px; font: 600 12px/1.2 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        letter-spacing: 0.5px; display: none; z-index: 9999;
+      }
+      #recBadge.show{display:block}
+
+      /* Transcoding badge */
+      #transcodeBadge{
+        position: fixed; bottom: 164px; left: 50%; transform: translateX(-50%);
+        padding: 6px 10px; background: rgba(0,0,0,0.65); color: #cfe7ff; border: 1px solid #62a0ff;
+        border-radius: 10px; font: 600 12px/1.2 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        letter-spacing: 0.5px; display: none; z-index: 9999;
+      }
+      #transcodeBadge.show{display:block}
+
+      /* Hidden compositor canvas (captures video + overlay) */
+      #compositeCanvas{position:fixed;left:-9999px;top:-9999px;width:1px;height:1px}
+    </style>
+
+    <script>
+      /* ---------- Smoothing components ---------- */
+      AFRAME.registerComponent('smooth-position', {
+        schema: { factor: { type: 'number', default: 0.15 } },
+        init(){ this.targetPosition=new THREE.Vector3(); this.currentPosition=new THREE.Vector3(); },
+        tick(){
+          const parent=this.el.parentElement; if(!parent) return;
+          this.targetPosition.copy(parent.object3D.position).add(new THREE.Vector3(0,-0.25,0));
+          this.currentPosition.lerp(this.targetPosition,this.data.factor);
+          this.el.object3D.position.copy(this.currentPosition);
+        }
+      });
+
+      AFRAME.registerComponent('smooth-rotation', {
+        schema: { factor: { type: 'number', default: 0.15 } },
+        init(){ this.targetQuaternion=new THREE.Quaternion(); this.currentQuaternion=new THREE.Quaternion(); },
+        tick(){
+          const parent=this.el.parentElement; if(!parent) return;
+          this.targetQuaternion.copy(parent.object3D.quaternion);
+          this.currentQuaternion.slerp(this.targetQuaternion,this.data.factor);
+          this.el.object3D.quaternion.copy(this.currentQuaternion);
+        }
+      });
+
+      /* ---------- Capture + Compositing + MP4 export ---------- */
+      let mediaRecorder=null, recordedChunks=[], isRecording=false;
+      const LONG_PRESS_MS=380;
+      let longPressTimer=null, pressStartAt=0;
+
+      // Compositor state
+      let compositeCanvas, compositeCtx, compositeRAF=null;
+
+      // ffmpeg.wasm state (lazy-loaded)
+      let ffmpeg=null, ffmpegReady=false;
+
+      const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+
+      function getSceneCanvas(){
+        const scene=document.querySelector('a-scene');
+        return (scene && scene.canvas) ? scene.canvas :
+          Array.from(document.querySelectorAll('canvas')).find(c=>c.width>0 && c.height>0);
+      }
+      function getCameraVideo(){
+        return document.querySelector('video.mindar-video') ||
+               document.querySelector('#mindar-video') ||
+               document.querySelector('video');
+      }
+
+      function ensureCompositorSized(){
+        const glCanvas=getSceneCanvas(); if(!glCanvas) return false;
+        const w=glCanvas.width, h=glCanvas.height;
+        if(!w || !h) return false;
+        if(!compositeCanvas){
+          compositeCanvas=document.createElement('canvas');
+          compositeCanvas.id='compositeCanvas';
+          document.body.appendChild(compositeCanvas);
+          compositeCtx=compositeCanvas.getContext('2d', { alpha: false, desynchronized: true });
+        }
+        if(compositeCanvas.width!==w || compositeCanvas.height!==h){
+          compositeCanvas.width=w; compositeCanvas.height=h;
+        }
+        return true;
+      }
+
+      function drawCompositeFrame(){
+        const vid=getCameraVideo();
+        const glCanvas=getSceneCanvas();
+        if(!vid || !glCanvas || !compositeCtx) return;
+
+        const w=compositeCanvas.width, h=compositeCanvas.height;
+
+        // Draw camera (cover-fit)
+        const vw=vid.videoWidth || vid.width || w;
+        const vh=vid.videoHeight || vid.height || h;
+        if(vw && vh){
+          const scale=Math.max(w/vw, h/vh);
+          const dw=vw*scale, dh=vh*scale;
+          const dx=(w-dw)/2, dy=(h-dh)/2;
+          compositeCtx.drawImage(vid, dx, dy, dw, dh);
+        }else{
+          compositeCtx.fillStyle='black';
+          compositeCtx.fillRect(0,0,w,h);
+        }
+
+        // Draw overlay
+        compositeCtx.drawImage(glCanvas, 0, 0, w, h);
+      }
+
+      function startCompositeLoop(){
+        if(compositeRAF) return;
+        const loop=()=>{ drawCompositeFrame(); compositeRAF=requestAnimationFrame(loop); };
+        compositeRAF=requestAnimationFrame(loop);
+      }
+      function stopCompositeLoop(){
+        if(compositeRAF){ cancelAnimationFrame(compositeRAF); compositeRAF=null; }
+      }
+
+      function saveBlob(blob, filename){
+        const url=URL.createObjectURL(blob);
+        const a=document.createElement('a');
+        a.href=url; a.download=filename;
+        const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
+        if(isIOS){ window.open(url,'_blank'); } else { document.body.appendChild(a); a.click(); document.body.removeChild(a); }
+        URL.revokeObjectURL(url);
+      }
+
+      async function ensureFFmpeg(){
+        if(ffmpegReady) return;
+        const { createFFmpeg, fetchFile } = FFmpeg;
+        ffmpeg = createFFmpeg({ log:false, corePath: undefined }); // use default CDN core
+        const badge = document.getElementById('transcodeBadge');
+        badge.textContent = 'Loading encoder…';
+        badge.classList.add('show');
+        await ffmpeg.load();
+        badge.classList.remove('show');
+        ffmpegReady = true;
+      }
+
+      function setUIRecording(on){
+        const btn=document.getElementById('captureBtn');
+        const badge=document.getElementById('recBadge');
+        btn.classList.toggle('recording', on);
+        badge.classList.toggle('show', on);
+      }
+
+      function setTranscodeUI(on, text){
+        const badge=document.getElementById('transcodeBadge');
+        if(text) badge.textContent = text;
+        badge.classList.toggle('show', on);
+      }
+
+      function takeScreenshot(){
+        const vid=getCameraVideo();
+        if(!vid){ alert('Camera not ready yet.'); return; }
+        if(vid.readyState < 2){ alert('Camera initializing… try again in a moment.'); return; }
+        if(!ensureCompositorSized()){ alert('Canvas not ready yet.'); return; }
+        drawCompositeFrame();
+        try{
+          compositeCanvas.toBlob(blob => {
+            if(!blob){ alert('Unable to capture image.'); return; }
+            saveBlob(blob, `snapshot-${Date.now()}.png`);
+          }, 'image/png');
+        }catch(e){ alert('Unable to take screenshot on this device/browser.'); }
+      }
+
+      function pickRecordingMime(){
+        // Prefer real MP4 on Safari; otherwise H.264-in-WebM if available.
+        if(isSafari){
+          const mp4s = ['video/mp4;codecs=h264,aac','video/mp4;codecs=h264','video/mp4'];
+          for(const t of mp4s){ if(MediaRecorder.isTypeSupported(t)) return t; }
+        }
+        const webms = ['video/webm;codecs=h264','video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm'];
+        for(const t of webms){ if(MediaRecorder.isTypeSupported(t)) return t; }
+        return ''; // let browser choose
+      }
+
+      function startRecording(){
+        const vid=getCameraVideo();
+        if(!vid || vid.readyState < 2){ alert('Camera not ready yet.'); return; }
+        if(!ensureCompositorSized()){ alert('Canvas not ready yet.'); return; }
+        if(!('captureStream' in HTMLCanvasElement.prototype) || !('MediaRecorder' in window)){
+          alert('Recording not supported in this browser.');
+          return;
+        }
+
+        recordedChunks=[];
+        startCompositeLoop();
+        const stream=compositeCanvas.captureStream(30);
+        try{
+          const mime = pickRecordingMime();
+          const options = mime ? { mimeType: mime } : {};
+          mediaRecorder=new MediaRecorder(stream, options);
+          mediaRecorder.ondataavailable=e=>{ if(e.data.size) recordedChunks.push(e.data); };
+          mediaRecorder.onstop=async ()=>{
+            stopCompositeLoop();
+
+            // Build blob with the container/codec we actually got
+            const realType = mediaRecorder.mimeType || 'video/webm';
+            const rawBlob = new Blob(recordedChunks, { type: realType });
+
+            // If Safari gave us MP4, save directly; else transcode WebM → MP4
+            if(isSafari && realType.startsWith('video/mp4')){
+              saveBlob(rawBlob, `recording-${Date.now()}.mp4`);
+              return;
+            }
+
+            // Transcode to MP4 (H.264 video, AAC audio) using ffmpeg.wasm
+            try{
+              await ensureFFmpeg();
+              setTranscodeUI(true, 'Encoding MP4…');
+
+              const arrayBuffer = await rawBlob.arrayBuffer();
+              const u8 = new Uint8Array(arrayBuffer);
+
+              // Write input (detect extension by MIME)
+              const inName = realType.includes('webm') ? 'input.webm' : 'input.mkv';
+              ffmpeg.FS('writeFile', inName, u8);
+
+              // Run ffmpeg:
+              // -c:v libx264 : H.264 video
+              // -preset veryfast : reasonable speed-quality tradeoff
+              // -crf 23 : default quality (lower=better)
+              // -c:a aac -b:a 128k : AAC audio
+              // -movflags +faststart : better playback on mobile/streaming
+              await ffmpeg.run(
+                '-i', inName,
+                '-c:v', 'libx264',
+                '-preset', 'veryfast',
+                '-crf', '23',
+                '-c:a', 'aac',
+                '-b:a', '128k',
+                '-movflags', '+faststart',
+                'output.mp4'
+              );
+
+              const out = ffmpeg.FS('readFile', 'output.mp4');
+              const mp4Blob = new Blob([out.buffer], { type: 'video/mp4' });
+              saveBlob(mp4Blob, `recording-${Date.now()}.mp4`);
+
+              // Cleanup FS
+              try{ ffmpeg.FS('unlink', inName); }catch(_){}
+              try{ ffmpeg.FS('unlink', 'output.mp4'); }catch(_){}
+            }catch(err){
+              console.error(err);
+              alert('Failed to encode MP4. Saving original recording instead.');
+              // Fallback: save original as .webm
+              saveBlob(rawBlob, `recording-${Date.now()}.webm`);
+            }finally{
+              setTranscodeUI(false);
+            }
+          };
+          mediaRecorder.start();
+          isRecording=true; setUIRecording(true);
+        }catch(err){
+          console.error(err); stopCompositeLoop();
+          alert('Failed to start recording.');
+        }
+      }
+
+      function stopRecording(){
+        if(mediaRecorder && isRecording) mediaRecorder.stop();
+        isRecording=false; setUIRecording(false);
+      }
+
+      function setupCaptureButton(){
+        const btn=document.getElementById('captureBtn');
+        const clearPressTimer=()=>{ if(longPressTimer){ clearTimeout(longPressTimer); longPressTimer=null; } };
+
+        const onPressStart=(e)=>{
+          e.preventDefault();
+          pressStartAt=performance.now();
+          btn.classList.add('pressed');
+          if(!isRecording){
+            longPressTimer=setTimeout(()=>{ if(!isRecording) startRecording(); }, LONG_PRESS_MS);
+          }
+        };
+        const onPressEnd=(e)=>{
+          e.preventDefault();
+          btn.classList.remove('pressed');
+          const heldFor=performance.now()-pressStartAt;
+          const wasLong=heldFor>=LONG_PRESS_MS;
+          clearPressTimer();
+
+          if(isRecording){
+            if(!wasLong) stopRecording(); // quick tap stops
+          }else{
+            if(!wasLong) takeScreenshot(); // quick tap photo
+          }
+        };
+
+        btn.addEventListener('pointerdown', onPressStart, { passive:false });
+        btn.addEventListener('pointerup', onPressEnd, { passive:false });
+        btn.addEventListener('pointercancel', onPressEnd, { passive:false });
+        btn.addEventListener('contextmenu', e=>e.preventDefault());
+      }
+
+      /* ---------- Show/hide button when AR target is tracked ---------- */
+      function setupTargetVisibility(){
+        const target=document.querySelector('[mindar-image-target]');
+        const btn=document.getElementById('captureBtn');
+        const showBtn=()=>btn.classList.remove('hidden');
+        const hideBtn=()=>btn.classList.add('hidden');
+
+        target.addEventListener('targetFound', ()=>{ showBtn(); });
+        target.addEventListener('targetLost', ()=>{
+          hideBtn();
+          if(isRecording) stopRecording();
+        });
+        hideBtn();
+      }
+
+      /* Follow renderer resizes */
+      function hookResizeObserver(){
+        const gl=getSceneCanvas(); if(!gl) return;
+        const ro=new ResizeObserver(()=>{ ensureCompositorSized(); });
+        ro.observe(gl);
+        window.addEventListener('orientationchange', ()=> setTimeout(ensureCompositorSized, 250));
+      }
+
+      document.addEventListener('DOMContentLoaded', ()=>{ setupCaptureButton(); });
+      window.addEventListener('load', ()=>{
+        setupTargetVisibility();
+        const scene=document.querySelector('a-scene');
+        if(scene){
+          scene.addEventListener('loaded', ()=>{
+            ensureCompositorSized();
+            hookResizeObserver();
+          }, { once:true });
+        }else{
+          ensureCompositorSized();
+          hookResizeObserver();
+        }
+      });
+    </script>
+  </head>
+
+  <body>
+    <!-- UI -->
+    <div id="captureBtn" class="hidden" aria-label="Capture"><div class="inner"></div></div>
+    <div id="recBadge">● REC</div>
+    <div id="transcodeBadge">Encoding MP4…</div>
+
+    <a-scene
+      mindar-image="imageTargetSrc: targets.mind; maxTrack: 2; filterMinCF: 0.0001; filterBeta: 0.001"
+      color-space="sRGB"
+      renderer="colorManagement: true, physicallyCorrectLights"
+      vr-mode-ui="enabled: false"
+      device-orientation-permission-ui="enabled: false"
+    >
+      <a-assets>
+        <a-asset-item id="raccoonModel" src="model.glb"></a-asset-item>
+      </a-assets>
+
+      <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
+
+      <!-- Anchor for target index 0 -->
+      <a-entity id="arAnchor" mindar-image-target="targetIndex: 0">
+        <a-entity position="0 0.25 0">
+          <a-gltf-model
+            rotation="0 0 0"
+            position="0 0 0"
+            scale="0.02 0.02 0.02"
+            src="#raccoonModel"
+            animation-mixer
+            smooth-position="factor: 0.2"
+            smooth-rotation="factor: 0.2"
+          ></a-gltf-model>
+        </a-entity>
+      </a-entity>
+    </a-scene>
+  </body>
+</html>
